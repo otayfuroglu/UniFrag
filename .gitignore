@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+example_output/
+mof_nodes_lib/
+mof_linkers_lib/
+cof_nodes_lib/
+cof_linkers_lib/

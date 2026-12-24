@@ -1,0 +1,9 @@
+# Versions UniFrag was validated with (Python 3.13).
+# pymatgen-core is pinned too: pymatgen alone would pull its newest release.
+pymatgen==2026.5.4
+pymatgen-core==2026.5.18
+numpy==2.2.6
+scipy==1.14.1
+networkx==3.6.1
+rdkit==2026.3.3
+moffragmentor==0.0.6
