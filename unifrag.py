@@ -512,12 +512,75 @@ def _collection_key(species, coords):
 
 def _clean_base_of(path):
     """The stem every fragment label of this input file starts with: file name
-    without .cif/.pdb, with [ ] _ removed (the same rule the flush functions
+    without .cif/.sdf/.pdb, with [ ] _ removed (the same rule the flush functions
     use to build labels)."""
-    base = os.path.basename(path)
-    if base.lower().endswith((".cif", ".pdb")):
-        base = base[:-4]
+    base = _strip_input_ext(os.path.basename(path))
     return base.replace("[", "").replace("]", "").replace("_", "")
+
+
+def _strip_input_ext(name):
+    """File name without its .cif/.sdf/.pdb extension."""
+    return name[:-4] if name.lower().endswith((".cif", ".sdf", ".pdb")) else name
+
+
+def _list_structure_files(folder):
+    """The .cif and .sdf inputs of a folder, in natural order. Labels are built
+    from the stem alone, so when X.cif and X.sdf are both present only the CIF
+    (it has the unit cell) is used."""
+    import glob
+    cifs = glob.glob(os.path.join(folder, "*.cif"))
+    stems = {_clean_base_of(c) for c in cifs}
+    sdfs = []
+    for f in glob.glob(os.path.join(folder, "*.[sS][dD][fF]")):
+        if _clean_base_of(f) in stems:
+            print(f"Skipping {os.path.basename(f)}: a CIF with the same name is present.")
+        else:
+            sdfs.append(f)
+    return sorted(cifs + sdfs, key=_natural_sort_key)
+
+
+# Box for a structure without a unit cell. Both supercell builders repeat any
+# axis shorter than 30 A, so a longer one keeps a single copy, and the empty
+# margin is far beyond every bond and stacking distance.
+_SDF_MIN_BOX = 31.0
+_SDF_VACUUM = 20.0
+
+
+def _sdf_to_cif(sdf_path, out_dir):
+    """Write the first molecule of an SDF file as a P1 CIF in out_dir, centred
+    in a box with empty space around it, and return the CIF's path.
+
+    SDF has no unit cell, so the structure is treated as a finite model: cuts
+    are made inside it, and nothing continues across the box. Only elements and
+    3D coordinates are used; bonds are found from distances, as for a CIF."""
+    from rdkit import Chem
+    from pymatgen.core import Lattice
+    from pymatgen.io.cif import CifWriter
+    name = os.path.basename(sdf_path)
+    # No sanitization: metal centres break RDKit's valence rules.
+    supplier = Chem.SDMolSupplier(str(sdf_path), sanitize=False, removeHs=False)
+    mol = supplier[0] if len(supplier) else None
+    if mol is None or mol.GetNumAtoms() == 0:
+        raise ValueError(f"{name} holds no readable molecule")
+    if len(supplier) > 1:
+        print(f"Warning: {name} holds {len(supplier)} molecules; only the first is used.")
+    if mol.GetNumConformers() == 0 or not mol.GetConformer().Is3D():
+        raise ValueError(f"{name} has no 3D coordinates (2D drawing)")
+    species = [a.GetSymbol() for a in mol.GetAtoms()]
+    if any(a.GetAtomicNum() == 0 for a in mol.GetAtoms()):
+        raise ValueError(f"{name} contains placeholder atoms (R groups or '*')")
+    if "C" in species and "H" not in species:
+        raise ValueError(f"{name} has no hydrogens; add them before fragmenting "
+                         "(SDF files often leave them out)")
+    xyz = np.array(mol.GetConformer().GetPositions(), dtype=float)
+    lo, hi = xyz.min(axis=0), xyz.max(axis=0)
+    box = np.maximum(hi - lo + _SDF_VACUUM, _SDF_MIN_BOX)
+    struct = Structure(Lattice.orthorhombic(*box), species,
+                       xyz - (lo + hi) / 2 + box / 2, coords_are_cartesian=True)
+    cif_path = os.path.join(out_dir, _strip_input_ext(name) + ".cif")
+    CifWriter(struct).write_file(cif_path)
+    print(f"Read {name}: {len(species)} atoms, no unit cell; treated as a finite structure.")
+    return cif_path
 
 
 def _label_belongs_to(label, clean_base):
@@ -11048,10 +11111,14 @@ def _choose_cof_min(normal, first_ring, one_linker,
 def _process_cof_file(args_tuple):
     cif_path, radius, center, layer_mode, timeout = args_tuple
     import os
-    base = os.path.basename(cif_path)
-    if base.endswith(".cif"):
-        base = base[:-4]
+    src_path = cif_path   # the user's file; cif_path may become a converted copy
+    base = _strip_input_ext(os.path.basename(src_path))
+    _sdf_dir = None
     try:
+        if src_path.lower().endswith(".sdf"):
+            import tempfile
+            _sdf_dir = tempfile.mkdtemp(prefix="unifrag_sdf_")
+            cif_path = _sdf_to_cif(src_path, _sdf_dir)
         with _timeout_context(timeout):
             frag = COFFragmenter(radius=radius, layer_mode=layer_mode)
 
@@ -11070,19 +11137,19 @@ def _process_cof_file(args_tuple):
                 print(f"[{base}] PRE-SCAN REJECTED - {reason}")
                 try:
                     import shutil
-                    dest_dir = os.path.join(os.path.dirname(cif_path),
+                    dest_dir = os.path.join(os.path.dirname(src_path),
                                             "prescan_quarantine")
                     os.makedirs(dest_dir, exist_ok=True)
-                    shutil.move(cif_path, os.path.join(dest_dir, os.path.basename(cif_path)))
+                    shutil.move(src_path, os.path.join(dest_dir, os.path.basename(src_path)))
                     with open(os.path.join(dest_dir, "prescan_report.csv"), "a") as fh:
                         fh.write('"{}","{}","{}"\n'.format(
-                            os.path.basename(cif_path),
+                            os.path.basename(src_path),
                             ";".join(rule for rule, _ in _defects),
                             reason.replace('"', "'")))
                 except Exception as move_err:
                     print(f"[{base}] Failed to quarantine rejected file: {move_err}")
                 return {
-                    "cif": os.path.basename(cif_path),
+                    "cif": os.path.basename(src_path),
                     "norm_atoms": "PRESCAN", "norm_formula": "PRESCAN",
                     "min_atoms": "PRESCAN", "min_formula": "PRESCAN",
                     "norm_res": None, "min_res": None,
@@ -11208,7 +11275,7 @@ def _process_cof_file(args_tuple):
                         _r.formal_charge = None
 
         return {
-            "cif": os.path.basename(cif_path),
+            "cif": os.path.basename(src_path),
             "norm_atoms": norm_atoms,
             "norm_formula": norm_formula,
             "min_atoms": min_atoms,
@@ -11222,14 +11289,14 @@ def _process_cof_file(args_tuple):
         print(f"[{base}] TimeoutError: {e}")
         try:
             import shutil
-            dest_dir = os.path.join(os.path.dirname(cif_path), "timed_out_structures")
+            dest_dir = os.path.join(os.path.dirname(src_path), "timed_out_structures")
             os.makedirs(dest_dir, exist_ok=True)
-            shutil.move(cif_path, os.path.join(dest_dir, os.path.basename(cif_path)))
+            shutil.move(src_path, os.path.join(dest_dir, os.path.basename(src_path)))
             print(f"[{base}] Moved timed-out file to {dest_dir}")
         except Exception as move_err:
             print(f"[{base}] Failed to move timed-out file: {move_err}")
         return {
-            "cif": os.path.basename(cif_path),
+            "cif": os.path.basename(src_path),
             "norm_atoms": "TIMEOUT", "norm_formula": "TIMEOUT",
             "min_atoms": "TIMEOUT", "min_formula": "TIMEOUT",
             "norm_res": None, "min_res": None,
@@ -11239,7 +11306,7 @@ def _process_cof_file(args_tuple):
     except Exception as e:
         print(f"[{base}] Error: {e}")
         return {
-            "cif": os.path.basename(cif_path),
+            "cif": os.path.basename(src_path),
             "norm_atoms": "ERROR", "norm_formula": "ERROR",
             "min_atoms": "ERROR", "min_formula": "ERROR",
             "norm_res": None, "min_res": None,
@@ -11247,6 +11314,9 @@ def _process_cof_file(args_tuple):
             "only_node_res": []
         }
     finally:
+        if _sdf_dir:
+            import shutil
+            shutil.rmtree(_sdf_dir, ignore_errors=True)
         _tmp = locals().get("_tmp_dir")
         if _tmp:
             import shutil
@@ -11332,15 +11402,19 @@ def _process_bio_file(args_tuple):
 def _process_mof_file(args_tuple):
     cif_path, radius, center, nmetals, timeout = args_tuple
     import os
-    base = os.path.basename(cif_path)
-    if base.endswith(".cif"):
-        base = base[:-4]
+    src_path = cif_path   # the user's file; cif_path may become a converted copy
+    base = _strip_input_ext(os.path.basename(src_path))
+    _sdf_dir = None
     
     # Passing None to skip individual file saving in folder mode
     out_norm = None
     out_min = None
     
     try:
+        if src_path.lower().endswith(".sdf"):
+            import tempfile
+            _sdf_dir = tempfile.mkdtemp(prefix="unifrag_sdf_")
+            cif_path = _sdf_to_cif(src_path, _sdf_dir)
         with _timeout_context(timeout):
             frag = MOFFragmenter(radius=radius)
 
@@ -11357,19 +11431,19 @@ def _process_mof_file(args_tuple):
                 print(f"[{base}] PRE-SCAN REJECTED - {reason}")
                 try:
                     import shutil
-                    dest_dir = os.path.join(os.path.dirname(cif_path),
+                    dest_dir = os.path.join(os.path.dirname(src_path),
                                             "prescan_quarantine")
                     os.makedirs(dest_dir, exist_ok=True)
-                    shutil.move(cif_path, os.path.join(dest_dir, os.path.basename(cif_path)))
+                    shutil.move(src_path, os.path.join(dest_dir, os.path.basename(src_path)))
                     with open(os.path.join(dest_dir, "prescan_report.csv"), "a") as fh:
                         fh.write('"{}","{}","{}"\n'.format(
-                            os.path.basename(cif_path),
+                            os.path.basename(src_path),
                             ";".join(rule for rule, _ in _defects),
                             reason.replace('"', "'")))
                 except Exception as move_err:
                     print(f"[{base}] Failed to quarantine rejected file: {move_err}")
                 return {
-                    "cif": os.path.basename(cif_path),
+                    "cif": os.path.basename(src_path),
                     "norm_atoms": "PRESCAN", "norm_formula": "PRESCAN",
                     "min_atoms": "PRESCAN", "min_formula": "PRESCAN",
                     "norm_res": None, "min_res": None,
@@ -11426,7 +11500,7 @@ def _process_mof_file(args_tuple):
                         _r.formal_charge = None
 
         return {
-            "cif": os.path.basename(cif_path),
+            "cif": os.path.basename(src_path),
             "norm_atoms": norm_atoms,
             "norm_formula": norm_formula,
             "min_atoms": min_atoms,
@@ -11439,14 +11513,14 @@ def _process_mof_file(args_tuple):
         print(f"[{base}] TimeoutError: {e}")
         try:
             import shutil
-            dest_dir = os.path.join(os.path.dirname(cif_path), "timed_out_structures")
+            dest_dir = os.path.join(os.path.dirname(src_path), "timed_out_structures")
             os.makedirs(dest_dir, exist_ok=True)
-            shutil.move(cif_path, os.path.join(dest_dir, os.path.basename(cif_path)))
+            shutil.move(src_path, os.path.join(dest_dir, os.path.basename(src_path)))
             print(f"[{base}] Moved timed-out file to {dest_dir}")
         except Exception as move_err:
             print(f"[{base}] Failed to move timed-out file: {move_err}")
         return {
-            "cif": os.path.basename(cif_path),
+            "cif": os.path.basename(src_path),
             "norm_atoms": "TIMEOUT",
             "norm_formula": "TIMEOUT",
             "min_atoms": "TIMEOUT",
@@ -11458,7 +11532,7 @@ def _process_mof_file(args_tuple):
     except Exception as e:
         print(f"[{base}] Error: {e}")
         return {
-            "cif": os.path.basename(cif_path),
+            "cif": os.path.basename(src_path),
             "norm_atoms": "ERROR",
             "norm_formula": "ERROR",
             "min_atoms": "ERROR",
@@ -11467,14 +11541,17 @@ def _process_mof_file(args_tuple):
             "min_res": None,
             "only_linker_res": []
         }
-
+    finally:
+        if _sdf_dir:
+            import shutil
+            shutil.rmtree(_sdf_dir, ignore_errors=True)
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="OOP fragmenter core for MOF / COF / Bio-macromolecule"
     )
-    parser.add_argument("input_path", help="CIF/PDB file or folder containing CIF files")
+    parser.add_argument("input_path", help="CIF or SDF file (PDB for --kind bio), or a folder of them")
     parser.add_argument("--kind", choices=["mof", "cof", "bio"], default="mof")
     parser.add_argument("--nproc", type=int, default=1, help="Number of parallel processes for folder mode.")
     # MOF / COF shared
@@ -11531,8 +11608,7 @@ def main():
         
         is_dir = os.path.isdir(args.input_path)
         if is_dir:
-            cif_files = sorted(glob.glob(os.path.join(args.input_path, "*.cif")),
-                               key=_natural_sort_key)
+            cif_files = _list_structure_files(args.input_path)
             out_dir = args.input_path
         else:
             if not os.path.exists(args.input_path):
@@ -11542,7 +11618,7 @@ def main():
             out_dir = os.path.dirname(os.path.abspath(args.input_path))
             
         if not cif_files:
-            print(f"No CIF files found to process.")
+            print(f"No CIF or SDF files found to process.")
             return
             
         csv_path = os.path.join(out_dir, "fragmentation_summary.csv")
@@ -11614,7 +11690,7 @@ def main():
                     seen_keys.add(ckey)
                     suffix = "Min" if key == "min_res" else ""
                     base_name = r["cif"]
-                    if base_name.endswith(".cif"): base_name = base_name[:-4]
+                    base_name = _strip_input_ext(base_name)
                     clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                     frag_name = f"{clean_base}FragMof{suffix}"
                     new_extxyz_frags.append((res_obj.species, res_obj.coords, frag_name,
@@ -11628,7 +11704,7 @@ def main():
                         continue
                     seen_keys.add(ckey)
                     base_name = r["cif"]
-                    if base_name.endswith(".cif"): base_name = base_name[:-4]
+                    base_name = _strip_input_ext(base_name)
                     clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                     # No "_" anywhere in a label: QM drivers key restart files on
                     # label.split("_")[0], so "X_0" and "X_1" would share one GBW.
@@ -11685,7 +11761,7 @@ def main():
                                   extra=reason, capped_h=capped_h)
             else:
                 base_name = r["cif"]
-                if base_name.endswith(".cif"): base_name = base_name[:-4]
+                base_name = _strip_input_ext(base_name)
                 clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                 
                 _update_csv_rows(
@@ -11725,8 +11801,7 @@ def main():
 
         is_dir = os.path.isdir(args.input_path)
         if is_dir:
-            cif_files = sorted(glob.glob(os.path.join(args.input_path, "*.cif")),
-                               key=_natural_sort_key)
+            cif_files = _list_structure_files(args.input_path)
             out_dir = args.input_path
         else:
             if not os.path.exists(args.input_path):
@@ -11736,7 +11811,7 @@ def main():
             out_dir = os.path.dirname(os.path.abspath(args.input_path))
 
         if not cif_files:
-            print(f"No CIF files found to process.")
+            print(f"No CIF or SDF files found to process.")
             return
 
         csv_path = os.path.join(out_dir, "fragmentation_summary.csv")
@@ -11810,7 +11885,7 @@ def main():
                     seen_keys.add(ckey)
                     suffix = "Min" if key == "min_res" else ""
                     base_name = r["cif"]
-                    if base_name.endswith(".cif"): base_name = base_name[:-4]
+                    base_name = _strip_input_ext(base_name)
                     clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                     frag_name = f"{clean_base}FragCof{suffix}"
                     new_extxyz_frags.append((res_obj.species, res_obj.coords, frag_name,
@@ -11824,7 +11899,7 @@ def main():
                         continue
                     seen_keys.add(ckey)
                     base_name = r["cif"]
-                    if base_name.endswith(".cif"): base_name = base_name[:-4]
+                    base_name = _strip_input_ext(base_name)
                     clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                     suffix = f"{idx}" if len(r["only_linker_res"]) > 1 else ""
                     frag_name = f"{clean_base}FragCofOnlyLinker{suffix}"
@@ -11839,7 +11914,7 @@ def main():
                         continue
                     seen_keys.add(ckey)
                     base_name = r["cif"]
-                    if base_name.endswith(".cif"): base_name = base_name[:-4]
+                    base_name = _strip_input_ext(base_name)
                     clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                     suffix = f"{idx}" if len(r["only_node_res"]) > 1 else ""
                     frag_name = f"{clean_base}FragCofOnlyNode{suffix}"
@@ -11883,7 +11958,7 @@ def main():
                                   extra=reason, capped_h=capped_h)
             else:
                 base_name = r["cif"]
-                if base_name.endswith(".cif"): base_name = base_name[:-4]
+                base_name = _strip_input_ext(base_name)
                 clean_base = base_name.replace("[", "").replace("]", "").replace("_", "")
                 
                 _update_csv_rows(

@@ -12,7 +12,7 @@ For each structure UniFrag writes:
 - a **minimized** fragment: one linker kept whole and the others shortened, written when the normal fragment has more than 50 atoms;
 - the separate **building blocks**: the capped linker and, for COFs, the capped node.
 
-Input is CIF for MOFs and COFs, and PDB for proteins.
+Input is CIF or SDF for MOFs and COFs, and PDB for proteins.
 
 ## Installation
 
@@ -62,6 +62,19 @@ python unifrag.py path/to/cif_folder --kind cof --nproc 8
 Remove free solvent and resolve disorder in the CIF first. Structures with overlapping or missing atoms are rejected before fragmentation.
 
 A folder run resumes where it stopped. Add `--overwrite` to start again.
+
+### SDF input
+
+```bash
+python unifrag.py path/to/structure.sdf --kind mof
+```
+
+An SDF file has no unit cell, so UniFrag treats it as a finite piece of the framework. Use a CIF when you have one. For SDF:
+
+- The piece must contain at least one complete node with its full linkers, 3D coordinates and all hydrogens. Files without these are rejected or give incomplete fragments.
+- COFs give a single layer; the stacked two-layer fragment needs a unit cell. The separate COF building blocks can include partial linkers from the edge of the piece.
+- Only the first molecule of a file is used.
+- If a folder holds `X.cif` and `X.sdf`, only the CIF is used.
 
 ### Output files
 
