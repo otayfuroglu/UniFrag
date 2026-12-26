@@ -35,7 +35,7 @@ conda install -c conda-forge pdbfixer openmm
 ## Quick start
 
 ```bash
-./run_example_mof.sh    # IRMOF-10 and MgMOF-74
+./run_example_mof.sh    # IRMOF-10 and MgMOF-74, a few minutes
 ./run_example_cof.sh    # COF-TpAzo
 ```
 
@@ -122,7 +122,7 @@ python unifrag.py protein.pdb --kind bio --window-size 5 --stride 1 --ph 7.0
 
 ## Limitations
 
-- **Keep `--radius` at 6.0 for MOF-74 type rods.** At 4.0 the ligands of the edge metals are cut down to single oxygen atoms. The charge check does not catch this, so such a fragment is still labelled `charge=0`.
+- **Check the added hydrogens by eye.** When two nitrogen atoms were bound to the same removed metal, their added hydrogens can end up only about 1.45 Å apart. When the CIF has an incomplete or disordered ring, an added hydrogen can point in the wrong direction. The charge check catches neither.
 - The charge check assigns formal charges from the bonding pattern. Look at the fragments of a new structure type before starting expensive calculations.
 - Open-shell metals still need the correct spin multiplicity in your QM input; UniFrag does not set it.
 

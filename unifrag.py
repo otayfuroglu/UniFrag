@@ -188,10 +188,10 @@ def _fc_atom_flags(sym, q):
     return 0, 1
 
 
-def _fc_solve(species, atoms, adj, pick):
+def _fc_solve(species, atoms, adj, pick, forbid=frozenset()):
     """Best pairing of one pi system for fixed valence states.
     Returns (charge, implausible, charged, {atom: charge})."""
-    charge, _pairs = _fc_match(species, atoms, adj, pick)
+    charge, _pairs = _fc_match(species, atoms, adj, pick, forbid)
     bad = chg = 0
     for i, q in charge.items():
         b, c = _fc_atom_flags(species[i], q)
@@ -241,10 +241,77 @@ def _fc_match(species, atoms, adj, pick, forbid=frozenset()):
     return charge, pairs
 
 
-def _fc_molecule(species, comp, adj, cache=None):
+# Longest C=X still read as a double bond when its ring is also quinoid, and
+# the shortest longest-ring-bond of a quinoid ring. Measured on 3109 CR MOFs:
+# quinones (dhbq, anilate) draw C=O at 1.20-1.28 A in rings whose longest C-C is
+# 1.47-1.55 A; phenolates have an even ring (<= 1.46 A) or C-O >= 1.29 A.
+# Below _CARBONYL_MAX_CX the bond is double whatever the ring looks like: an
+# idealised model may draw a quinone ring even (WUTBEU, C=O 1.20 A), while the
+# shortest phenolate C-O on an even ring was 1.256 A.
+_CARBONYL_MAX_CX = {"O": 1.23, "S": 1.65}
+_QUINOID_MAX_CX = {"O": 1.285, "S": 1.71}
+_QUINOID_MIN_RING_MAX_CC = 1.465
+
+
+def _fc_aryl_oxide_bonds(species, adj, dist):
+    """C-X bonds (X = terminal O or S) that are single because the ring
+    carbon belongs to a benzene ring: frozenset of frozenset((c, x)), the
+    `forbid` argument of _fc_molecule.
+
+    The bond graph alone cannot tell dobdc(4-) from its two-electron oxidised
+    quinone (2-): both have the same atoms, and fewer charged atoms wins. The
+    geometry can. C=X needs a carbonyl-length C-X, or a short C-X AND a
+    six-membered all-carbon sp2 ring with a long C-C bond; anything else is a
+    phenolate or thiolate. Not
+    covered: N (diimine/diamide), Se, rings of another size or with a
+    heteroatom (pyridone), and semiquinones, which are not closed-shell.
+    `dist(i, j)` returns the bonded distance.
+    """
+    out = set()
+    for x in adj:
+        if species[x] not in _QUINOID_MAX_CX:
+            continue
+        heavy = [j for j in adj[x] if species[j] != "H"]
+        if len(heavy) != 1 or species[heavy[0]] != "C":
+            continue
+        c = heavy[0]
+        if dist(c, x) <= _CARBONYL_MAX_CX[species[x]]:
+            continue
+        rings = _fc_sp2_c6_rings(species, adj, c)
+        if not rings:
+            continue
+        quinoid = dist(c, x) <= _QUINOID_MAX_CX[species[x]] and all(
+            max(dist(r[k], r[(k + 1) % 6]) for k in range(6)) >= _QUINOID_MIN_RING_MAX_CC
+            for r in rings)
+        if not quinoid:
+            out.add(frozenset((c, x)))
+    return frozenset(out)
+
+
+def _fc_sp2_c6_rings(species, adj, c):
+    """Six-membered rings of three-connected carbons through atom c."""
+    def sp2(k):
+        return species[k] == "C" and len(adj[k]) == 3
+    if not sp2(c):
+        return []
+    rings, stack = [], [[c]]
+    while stack:
+        path = stack.pop()
+        for j in adj[path[-1]]:
+            if len(path) == 6:
+                if j == c and path[1] < path[-1]:
+                    rings.append(path)
+            elif j not in path and sp2(j):
+                stack.append(path + [j])
+    return rings
+
+
+def _fc_molecule(species, comp, adj, cache=None, forbid=frozenset()):
     """(charge, implausible, charged, {atom: charge}) of the best closed-shell
     structure of one molecule, or None when it has none (a bare or bridging
-    H, an element outside the table, too many S/P states to enumerate)."""
+    H, an element outside the table, too many S/P states to enumerate).
+    `forbid`: bonds that may not be double (_fc_aryl_oxide_bonds); it must be
+    the same for every call that shares a `cache`."""
     import itertools
     for i in comp:
         if species[i] == "H" and len(adj[i]) != 1:
@@ -297,7 +364,7 @@ def _fc_molecule(species, comp, adj, cache=None):
                 if any(on for _, _, on in pick.values()):
                     variants.append({i: (m, fq, False) for i, (m, fq, _) in pick.items()})
                 for onium_off, v in enumerate(variants):
-                    res = _fc_solve(species, system, adj, v)
+                    res = _fc_solve(species, system, adj, v, forbid)
                     key = (res[1], res[2], abs(res[0]), 1 - onium_off if len(variants) > 1 else 0)
                     if best_key is None or key < best_key:
                         best, best_key = res, key
@@ -1024,14 +1091,25 @@ class BaseFragmenter:
                     pts_centered = pts - centroid
                     _, _, vh = np.linalg.svd(pts_centered, full_matrices=False)
                     normal = vh[-1, :]
+                    bisector = dvec
                     dvec = dvec - np.dot(dvec, normal) * normal
                     nd = np.linalg.norm(dvec)
                     if nd > 1e-8:
                         dvec = dvec / nd
+                    # The bisector lies in the plane of the two ring bonds. A
+                    # fitted plane far from it is not this ring's plane:
+                    # disordered or fused atoms within 3 bonds tilted it.
+                    max_tilt = self._SP2_PLANE_MAX_TILT
+                    if max_tilt is not None and float(np.dot(dvec, bisector)) < np.cos(np.deg2rad(max_tilt)):
+                        dvec = bisector
             # ---------------------------------------------
 
             bl = self.cap_bond_length(species[parent])
             coords[hidx] = self._clear_sp2_cap(species, coords, hidx, parent, nbs, u, bl, dvec)
+
+    # Largest turn (degrees) the fitted ring plane may give an sp2 cap; None
+    # leaves it unlimited, as COF and macromolecule output has always been.
+    _SP2_PLANE_MAX_TILT = None
 
     # An sp2 cap is moved off its ideal bisector only when that lands closer
     # than this to an atom outside its own C(X)(Y)-H unit. Same 1.5 A that
@@ -1998,6 +2076,13 @@ class BaseFragmenter:
                 
         return clean_species, clean_coords
 
+    # Keep an atom that joins two kept groups (the CH2 of malonate or
+    # phosphonoacetate, the O of a diphenyl ether held at both ends). Cutting it
+    # leaves two caps pointing at the same empty spot from 2.5 A, and turns one
+    # chelating ligand into two molecules. Longer chains are cut as before:
+    # their caps point at different atoms.
+    _KEEP_SINGLE_ATOM_BRIDGES = False
+
     def _get_first_ring_keep_heavy(self, hadj, bridge_atoms, species_map=None):
         ring_edges = set()
         ring_nodes = set()
@@ -2053,6 +2138,12 @@ class BaseFragmenter:
                                 comp.add(nb)
                                 cq.append(nb)
                 keep_atoms.update(comp)
+
+        if self._KEEP_SINGLE_ATOM_BRIDGES:
+            keep_atoms.update(
+                a for a in hadj if a not in keep_atoms
+                and (species_map is None or species_map.get(a) != "H")
+                and sum(1 for nb in hadj[a] if nb in keep_atoms) >= 2)
 
         # Carboxylate/phosphonate/sulfonate preservation:
         # Do a single-pass expansion to retain O/S/P/N atoms that are directly bonded
@@ -2178,6 +2269,10 @@ class BaseFragmenter:
 class MOFFragmenter(BaseFragmenter):
     METALS = {"Mg", "Zn", "Cu", "Fe", "Co", "Ni", "Mn", "Zr", "Ti", "V", "Cr", "Al"}
     LARGE_NON_METALS = {"Br", "I", "S", "P", "Cl"}
+    # Supercell sizes (A) tried in turn until the fragment no longer reaches
+    # its own image; nearly all fit in the first.
+    _SUPERCELL_REPEATS = (30.0, 45.0, 60.0)
+    _fragment_wraps = False
 
     def _unwrap_hydrogens(self, struct):
         try:
@@ -2423,6 +2518,12 @@ class MOFFragmenter(BaseFragmenter):
                 adj[j].append(i)
         return adj, bound
 
+    @staticmethod
+    def _aryl_oxide_bonds(species, coords, adj):
+        pos = np.asarray(coords, dtype=float)
+        return _fc_aryl_oxide_bonds(
+            species, adj, lambda a, b: float(np.linalg.norm(pos[a] - pos[b])))
+
     def _metal_oxidation_states(self, metals_present):
         """{metal: oxidation state} for the metals of this structure, or None.
 
@@ -2462,6 +2563,7 @@ class MOFFragmenter(BaseFragmenter):
         try:
             species = [s.species_string for s in struct]
             adj = {i: set() for i, s in enumerate(species) if s not in self.METALS}
+            length = {}
             centers, points, _images, dists = struct.get_neighbor_list(2.3)
             for i, j, d in zip(centers, points, dists):
                 i, j = int(i), int(j)
@@ -2470,10 +2572,14 @@ class MOFFragmenter(BaseFragmenter):
                 if self.is_valid_bond(species[i], species[j], float(d)):
                     adj[i].add(j)
                     adj[j].add(i)
+                    k = frozenset((i, j))
+                    length[k] = min(float(d), length.get(k, float("inf")))
             adj = {i: sorted(v) for i, v in adj.items()}
+            single = _fc_aryl_oxide_bonds(
+                species, adj, lambda a, b: length[frozenset((a, b))])
             q_org = 0
             for comp in _fc_components(adj):
-                res = _fc_molecule(species, comp, adj)
+                res = _fc_molecule(species, comp, adj, forbid=single)
                 if res is None or res[1]:
                     q_org = None
                     break
@@ -2531,9 +2637,10 @@ class MOFFragmenter(BaseFragmenter):
         if ox is None:
             return None
         adj, _ = self._nonmetal_graph(species, coords)
+        single = self._aryl_oxide_bonds(species, coords, adj)
         total = sum(ox[s] for s in species if s in self.METALS)
         for comp in _fc_components(adj):
-            res = _fc_molecule(species, comp, adj)
+            res = _fc_molecule(species, comp, adj, forbid=single)
             if res is None or res[1]:
                 return None
             total += res[0]
@@ -2573,6 +2680,9 @@ class MOFFragmenter(BaseFragmenter):
         co = [np.array(c, dtype=float) for c in coords]
         caps = {h for h in capped_h_indices if 0 <= h < len(sp) and sp[h] == "H"}
         adj, bound = self._nonmetal_graph(sp, co)
+        # Heavy atoms never move here and only H come and go, so one set serves
+        # every step.
+        single = self._aryl_oxide_bonds(sp, co, adj)
         cache = {}
         removed, added = set(), []
         metal_pos = [co[i] for i in range(len(sp)) if sp[i] in self.METALS]
@@ -2581,7 +2691,7 @@ class MOFFragmenter(BaseFragmenter):
             tot_q, bad, chg = q_metal, 0, 0
             comp_of, comp_q, charges = {}, {}, {}
             for comp in _fc_components(adj_):
-                res = _fc_molecule(sp_, comp, adj_, cache)
+                res = _fc_molecule(sp_, comp, adj_, cache, single)
                 if res is None:
                     return None
                 tot_q, bad, chg = tot_q + res[0], bad + res[1], chg + res[2]
@@ -2661,7 +2771,7 @@ class MOFFragmenter(BaseFragmenter):
                     removed.add(idx)
                     moved = True
                     break
-                new_h = self._place_balance_h(idx, sp, co, adj, removed)
+                new_h = self._place_balance_h(idx, sp, co, adj, removed, caps)
                 if new_h is None:
                     continue
                 adj[idx].append(new_h)
@@ -2693,10 +2803,114 @@ class MOFFragmenter(BaseFragmenter):
               f"capping H to make '{label}' neutral.")
         return out_sp, out_co, out_caps, True
 
-    def _place_balance_h(self, a, species, coords, adj, ignore=()):
+    _KEEP_SINGLE_ATOM_BRIDGES = True
+    # The in-plane splay of _clear_sp2_cap stops at the same angle.
+    _SP2_PLANE_MAX_TILT = 20.0
+
+    # An O-H cap needs this much room (A) to every atom it is not bonded to;
+    # the balancer asks the same of an H it adds.
+    _MIN_OH_CAP_GAP = 1.5
+
+    def _fix_terminal_cap_geometry(self, species, coords, capped_h_indices):
+        # The balancer may yet remove the H in the way, so nothing leaves its
+        # plane here; fix_odd_electron_multiplicity runs the full search.
+        self._separate_capped_oh(species, coords, capped_h_indices, in_plane_only=True)
+
+    def fix_odd_electron_multiplicity(self, species, coords, capped_h_indices, label):
+        """The shared parity and charge step, the last one that adds or removes
+        H, and then the final O-H directions."""
+        species, coords, capped_h_indices = super().fix_odd_electron_multiplicity(
+            species, coords, capped_h_indices, label)
+        self._separate_capped_oh(species, coords, capped_h_indices)
+        return species, coords, capped_h_indices
+
+    def _separate_capped_oh(self, species, coords, capped_h_indices, in_plane_only=False):
+        """Turn capped O-H about their C-O (X-O) bond where one is closer than
+        _MIN_OH_CAP_GAP to an atom it is not bonded to. Moves caps in place.
+
+        enforce_capped_oh_geometry gives each O-H one of two in-plane
+        positions with all other H fixed, so a COOH beside a phenol O-H can
+        find both taken although the phenol H has room on its other side.
+        Here an O-H and the capped O-H it touches are chosen together:
+        in-plane positions first, turning as few as possible, and steps of 30
+        degrees only when no in-plane choice is free. Without a free choice the
+        roomiest one is kept. O-H length and angle do not change. Not covered:
+        caps on C and N, whose direction is fixed by their own neighbours."""
+        n = len(species)
+        pos = np.array([np.asarray(c, dtype=float) for c in coords])
+        rotors = {}
+        for h in capped_h_indices or []:
+            if not (0 <= h < n) or species[h] != "H":
+                continue
+            d = np.linalg.norm(pos - pos[h], axis=1)
+            o = min((i for i in range(n) if species[i] == "O"),
+                    key=lambda i: d[i], default=None)
+            if o is None or not self.is_valid_bond("O", "H", float(d[o])):
+                continue
+            od = np.linalg.norm(pos - pos[o], axis=1)
+            axis = [i for i in range(n) if i != o and species[i] != "H"
+                    and species[i] not in self.METALS
+                    and self.is_valid_bond("O", species[i], float(od[i]))]
+            if len(axis) == 1:
+                rotors[h] = (o, axis[0])
+
+        def gaps(h, p, where):
+            d = np.linalg.norm(where - p, axis=1)
+            d[[h, rotors[h][0]]] = np.inf
+            return d
+
+        def turned(h, degrees):
+            o, a = rotors[h]
+            k = (pos[o] - pos[a]) / np.linalg.norm(pos[o] - pos[a])
+            v = pos[h] - pos[o]
+            r = np.deg2rad(degrees)
+            return pos[o] + (v * np.cos(r) + np.cross(k, v) * np.sin(r)
+                             + k * np.dot(k, v) * (1.0 - np.cos(r)))
+
+        def best_choice(group, angles):
+            """((free, -turned, gap), positions) of the best combination."""
+            options = {h: [(a, turned(h, a) if a else pos[h]) for a in angles]
+                       for h in group}
+            best = None
+            for combo in itertools.product(*(options[h] for h in group)):
+                where = pos.copy()
+                for h, (_a, p) in zip(group, combo):
+                    where[h] = p
+                gap = round(min(float(gaps(h, where[h], where).min()) for h in group), 3)
+                free = gap >= self._MIN_OH_CAP_GAP
+                n_turned = sum(1 for a, _p in combo if a)
+                key = (free, -n_turned if free else 0, gap)
+                if best is None or key > best[0]:
+                    best = (key, where)
+            return best
+
+        for h in sorted(rotors):
+            d = gaps(h, pos[h], pos)
+            if round(float(d.min()), 3) >= self._MIN_OH_CAP_GAP:
+                continue
+            # The capped O-H it may collide with in either position, nearest
+            # first; three rotors keep the 30 degree search small.
+            reach = {k: min(float(np.linalg.norm(pos[k] - p)) for p in (pos[h], turned(h, 180)))
+                     for k in rotors if k != h}
+            near = sorted((k for k in reach if reach[k] < self._MIN_OH_CAP_GAP),
+                          key=lambda k: (round(reach[k], 3), k))
+            group = [h] + near[:2]
+            before = round(min(float(gaps(k, pos[k], pos).min()) for k in group), 3)
+            choice = best_choice(group, (0, 180))
+            if not choice[0][0] and not in_plane_only:
+                choice = max(choice, best_choice(group, range(0, 360, 30)),
+                             key=lambda c: c[0])
+            if choice[0][2] > before:
+                pos = choice[1]
+        for h in rotors:
+            if not np.array_equal(pos[h], np.asarray(coords[h], dtype=float)):
+                coords[h] = pos[h].copy()
+
+    def _place_balance_h(self, a, species, coords, adj, ignore=(), caps=()):
         """Put one H on atom a, pointing away from its heavy neighbours, with
-        one bonded contact and >= 1.5 A to everything else. Returns its index
-        or None."""
+        one bonded contact and >= 1.5 A to everything else. Where another
+        capped O-H (`caps`) takes the room of an O-H, that one is turned.
+        Returns the index of the new H or None."""
         pos = np.asarray(coords[a], dtype=float)
         nbs = [j for j in adj[a] if species[j] != "H"]
         if nbs:
@@ -2712,7 +2926,7 @@ class MOFFragmenter(BaseFragmenter):
             if len(species) > before:
                 break
         if len(species) == before:
-            return None
+            return self._place_oh_turning_caps(a, vec, bl, species, coords, ignore, caps)
         new = len(species) - 1
         npos = np.asarray(coords[new], dtype=float)
         contacts = sum(1 for j in range(new) if j not in ignore
@@ -2724,9 +2938,35 @@ class MOFFragmenter(BaseFragmenter):
         if contacts != 1 or nearest < 1.5:
             species.pop()
             coords.pop()
-            return None
+            return self._place_oh_turning_caps(a, vec, bl, species, coords, ignore, caps)
         coords[new] = npos
         return new
+
+    def _place_oh_turning_caps(self, a, vec, bl, species, coords, ignore, caps):
+        """Fallback of _place_balance_h for an O: add its H and choose the
+        position together with the capped O-H around it. Nothing changes and
+        None is returned when the new H still has no room."""
+        if species[a] != "O":
+            return None
+        keep = [i for i in range(len(species)) if i not in ignore]
+        index = {old: k for k, old in enumerate(keep)}
+        sp = [species[i] for i in keep] + ["H"]
+        co = [np.asarray(coords[i], dtype=float) for i in keep]
+        co.append(co[index[a]] + bl * vec / np.linalg.norm(vec))
+        new = len(sp) - 1
+        self.enforce_capped_oh_geometry(sp, co, [new])
+        turnable = [index[h] for h in caps if h in index]
+        self._separate_capped_oh(sp, co, turnable + [new])
+        d = np.linalg.norm(np.array(co) - co[new], axis=1)
+        d[[new, index[a]]] = np.inf
+        if round(float(d.min()), 3) < self._MIN_OH_CAP_GAP:
+            return None
+        for old, k in index.items():
+            if k in turnable:
+                coords[old] = co[k]
+        species.append("H")
+        coords.append(co[new])
+        return len(species) - 1
 
     # ------------------------------------------------------------------
     # Parent pre-scan (MOF)
@@ -3732,6 +3972,37 @@ class MOFFragmenter(BaseFragmenter):
         return FragmentResult(species=species, coords=coords,
                               capped_h=list(capped_h_indices))
 
+    @staticmethod
+    def _build_supercell(struct, min_repeat=30.0):
+        """Supercell in which no atom meets its own image within min_repeat (A).
+
+        Each supercell atom is stored once, so a ligand that is needed at two
+        periodic images is lost at one of them. Long edges alone do not prevent
+        that: in a slanted cell a diagonal can be far shorter than any edge (a
+        primitive rhombohedral rod MOF has 15 A edges and a 7 A diagonal along
+        the rod). Such a cell is first rewritten in its reduced axes, then
+        repeated by plane spacing, which bounds every lattice vector."""
+        abc = struct.lattice.abc
+        dims = [max(1, int(np.ceil(min_repeat / a))) for a in abc]
+        dims = [max(3, d) if a < 15.0 else d for d, a in zip(dims, abc)]
+        plain = struct * dims
+        # In reduced axes the shortest lattice vector is a small combination.
+        steps = np.array(list(itertools.product(range(-3, 4), repeat=3)))
+        steps = steps[np.any(steps != 0, axis=1)]
+        repeats = steps @ plain.lattice.get_lll_reduced_lattice().matrix
+        if np.linalg.norm(repeats, axis=1).min() >= min_repeat - 1e-6:
+            return plain
+
+        matrix = np.array(struct.lattice.matrix, dtype=float)
+        to_reduced = np.rint(struct.lattice.get_lll_reduced_lattice().matrix
+                             @ np.linalg.inv(matrix)).astype(int)
+        reduced = to_reduced @ matrix
+        spacing = 1.0 / np.linalg.norm(np.linalg.inv(reduced), axis=0)
+        n = np.ceil(min_repeat / spacing - 1e-9).astype(int)
+        supercell = struct.copy()
+        supercell.make_supercell(np.diag(n) @ to_reduced, to_unit_cell=True)
+        return supercell
+
     def extract(self, mof_path, center_idx=-1, nmetals=3, output_path="fragment.xyz", minimize=False):
         self.extracted_linkers = []
         print(f"Loading '{mof_path}'...")
@@ -3758,10 +4029,55 @@ class MOFFragmenter(BaseFragmenter):
                     f"--center index {center_idx} is {struct[center_idx].species_string}, not a metal in {sorted(metals)}"
                 )
 
+        first = None
+        for min_repeat in self._SUPERCELL_REPEATS:
+            tried = self._fragment_from_supercell(
+                struct, center_idx, nmetals, minimize, structure_stem, min_repeat)
+            if first is None:
+                first = tried
+            if not tried[3]:
+                break
+            print(f"  -> Fragment runs into its own image in the {min_repeat:.0f} A "
+                  "supercell; a ligand is cut there.")
+            center_idx = tried[4]
+        else:
+            # A ligand that never ends (polymer, disordered chain) wraps in any box.
+            print("  -> WARNING: still wraps in the largest supercell; keeping the first fragment.")
+            tried = first
+        final_species, final_coords, self._last_capped_h_indices = tried[:3]
+
+        bool_flags = [i in getattr(self, "_last_capped_h_indices", []) for i in range(len(final_species))]
+        final_species, final_coords, bool_flags = self.enforce_single_molecule(final_species, final_coords, bool_flags)
+        self._last_capped_h_indices = [i for i, f in enumerate(bool_flags) if f]
+
+        self.optimize_capped_h_geometry_only(final_species, final_coords, self._last_capped_h_indices)
+        _label = str(output_path or 'mof_fragment')
+        final_species, final_coords, self._last_capped_h_indices = self.fix_odd_electron_multiplicity(final_species, final_coords, self._last_capped_h_indices, label=_label)
+        if output_path:
+            mol = Molecule(final_species, final_coords)
+            mol.to(filename=output_path, fmt="xyz")
+            print(f"Saved: {output_path}")
+        return FragmentResult(species=final_species, coords=final_coords,
+                              capped_h=list(self._last_capped_h_indices))
+
+    @staticmethod
+    def _parent_site_index(struct, site):
+        """Index in the parent cell of a supercell site."""
+        frac = struct.lattice.get_fractional_coords(site.coords)
+        delta = np.abs(np.mod(struct.frac_coords - frac + 0.5, 1.0) - 0.5).max(axis=1)
+        same = np.array([s.species_string == site.species_string for s in struct])
+        return int(np.argmin(np.where(same, delta, np.inf)))
+
+    def _fragment_from_supercell(self, struct, center_idx, nmetals, minimize, structure_stem, min_repeat):
+        """Grow the fragment in a supercell that repeats after min_repeat (A).
+
+        Returns (species, coords, capped H indices, wraps, parent index of the
+        start metal). `wraps` means the fragment reached across the supercell
+        boundary, so an atom it needs in two places is present in only one."""
+        metals = self.METALS
+        user_center = center_idx != -1
         print("Creating supercell...")
-        dims = [max(1, int(np.ceil(30.0 / a))) for a in struct.lattice.abc]
-        dims = [max(3, d) if a < 15.0 else d for d, a in zip(dims, struct.lattice.abc)]
-        supercell = struct * dims
+        supercell = self._build_supercell(struct, min_repeat)
 
         sc_center_cart = supercell.lattice.get_cartesian_coords([0.5, 0.5, 0.5])
         best_dist = float("inf")
@@ -3778,11 +4094,10 @@ class MOFFragmenter(BaseFragmenter):
         else:
             target_site = struct[center_idx]
             target_frac = np.array(target_site.frac_coords)
-            dims_arr = np.array(dims, dtype=float)
             for i, site in enumerate(supercell):
                 if site.species_string != target_site.species_string:
                     continue
-                parent_frac = np.mod(np.array(site.frac_coords) * dims_arr, 1.0)
+                parent_frac = np.mod(struct.lattice.get_fractional_coords(site.coords), 1.0)
                 frac_delta = np.abs(np.mod(parent_frac - target_frac + 0.5, 1.0) - 0.5)
                 if np.max(frac_delta) > 1e-3:
                     continue
@@ -3966,26 +4281,27 @@ class MOFFragmenter(BaseFragmenter):
                     # list, so no cap was known to the parity repair or the
                     # QA report).
                     cand_caps = list(getattr(self, "_last_capped_h_indices", []))
+                    cand_wraps = self._fragment_wraps
                     sz = len(sp)
                     metal_ct = sum(1 for x in sp if x in metals)
                     dist_val = np.linalg.norm(candidate[2] - c1)
                     print(f"       Candidate {idx + 1} (dist {dist_val:.2f} A) -> {sz} atoms, {metal_ct} metals")
                     if sz < best_size or (sz == best_size and dist_val < best_dist):
                         best_size = sz
-                        best_result = (sp, co, cand_caps)
+                        best_result = (sp, co, cand_caps, cand_wraps)
                         best_dist = dist_val
                     if metal_ct >= expected_metals:
                         if sz < best_valid_size or (sz == best_valid_size and dist_val < best_valid_dist):
                             best_valid_size = sz
-                            best_valid_result = (sp, co, cand_caps)
+                            best_valid_result = (sp, co, cand_caps, cand_wraps)
                             best_valid_dist = dist_val
 
                 if best_valid_result is not None:
                     print(f"     Selected metal-complete SBU candidate yielding {best_valid_size} atoms.")
-                    final_species, final_coords, self._last_capped_h_indices = best_valid_result
+                    final_species, final_coords, self._last_capped_h_indices, self._fragment_wraps = best_valid_result
                 else:
                     print(f"     No metal-complete candidate found. Selected smallest candidate yielding {best_size} atoms.")
-                    final_species, final_coords, self._last_capped_h_indices = best_result
+                    final_species, final_coords, self._last_capped_h_indices, self._fragment_wraps = best_result
             else:
                 print("     Could not find adjacent SBU. Reverting to 1 SBU.")
                 core_metals = set(sbu_metals)
@@ -4023,19 +4339,8 @@ class MOFFragmenter(BaseFragmenter):
                 zif_mode,
             )
 
-        bool_flags = [i in getattr(self, "_last_capped_h_indices", []) for i in range(len(final_species))]
-        final_species, final_coords, bool_flags = self.enforce_single_molecule(final_species, final_coords, bool_flags)
-        self._last_capped_h_indices = [i for i, f in enumerate(bool_flags) if f]
-
-        self.optimize_capped_h_geometry_only(final_species, final_coords, self._last_capped_h_indices)
-        _label = str(output_path or 'mof_fragment')
-        final_species, final_coords, self._last_capped_h_indices = self.fix_odd_electron_multiplicity(final_species, final_coords, self._last_capped_h_indices, label=_label)
-        if output_path:
-            mol = Molecule(final_species, final_coords)
-            mol.to(filename=output_path, fmt="xyz")
-            print(f"Saved: {output_path}")
-        return FragmentResult(species=final_species, coords=final_coords,
-                              capped_h=list(self._last_capped_h_indices))
+        return (final_species, final_coords, list(self._last_capped_h_indices),
+                self._fragment_wraps, self._parent_site_index(struct, sc_center_site))
 
     def _get_fragment(self, core_metals, initial_indices, supercell, sc_center_idx, is_infinite_sbu, nmetals, minimize, zif_mode=False):
         metals = self.METALS
@@ -4106,8 +4411,13 @@ class MOFFragmenter(BaseFragmenter):
                             unwrapped_nb_pos = unwrapped_coords[idx] + self._get_mic_vector(supercell, site.coords, n.coords)
                             broken_bonds.append((idx, unwrapped_nb_pos))
                     elif n_idx not in visited:
+                        # Follow the ligand, not just its donor atom. A ligand
+                        # with no atom inside the radius otherwise stayed as a
+                        # bare O on the edge metal (MOF-74 rods at radius 4),
+                        # and a water or hydroxide lost its H.
                         final_indices.add(n_idx)
                         visited.add(n_idx)
+                        comp_queue.append(n_idx)
                         unwrapped_coords[n_idx] = unwrapped_coords[idx] + self._get_mic_vector(supercell, site.coords, n.coords)
 
         print("Pruning partial linkers...")
@@ -4320,6 +4630,16 @@ class MOFFragmenter(BaseFragmenter):
             if idx not in rebuilt_unwrapped:
                 rebuilt_unwrapped[idx] = np.array(unwrapped_coords[idx])
         unwrapped_coords.update(rebuilt_unwrapped)
+
+        # A bond whose two atoms ended up apart closes a loop through the
+        # supercell boundary: one of them is needed at two periodic images.
+        self._fragment_wraps = any(
+            n.index in final_indices
+            and self.is_valid_bond(supercell[idx].species_string, n.species_string,
+                                   np.linalg.norm(n.coords - supercell[idx].coords))
+            and np.linalg.norm((unwrapped_coords[n.index] - unwrapped_coords[idx])
+                               - (n.coords - supercell[idx].coords)) > 1.0
+            for idx in final_indices for n in sc_all_neighbors[idx])
 
         delta_by_idx = {}
         for idx in final_indices:

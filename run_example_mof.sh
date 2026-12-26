@@ -17,8 +17,9 @@ for name in IRMOF-10 MgMOF-74; do
 
     echo "=== $name ==="
     # Run inside the output folder: UniFrag writes its results next to the CIF
-    # and the raw building blocks into the current directory.
-    (cd "$out" && "$PYTHON" "$ROOT/unifrag.py" "$name.cif" --kind mof)
+    # and the raw building blocks into the current directory. IRMOF-10 takes a
+    # few minutes, so allow more than the default 300 s on a slow or busy machine.
+    (cd "$out" && "$PYTHON" "$ROOT/unifrag.py" "$name.cif" --kind mof --timeout 1200)
 
     if [ ! -s "$out/fragments_collection.extxyz" ]; then
         echo "ERROR: no fragments were written for $name" >&2
